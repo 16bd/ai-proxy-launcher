@@ -337,13 +337,8 @@ internal sealed class LauncherForm : Form
             status.Text = "请彻底退出 Antigravity，再安装中文或恢复英文。";
             return;
         }
-        if (!install && !localization.HasRestoreState)
-        {
-            status.Text = "没有找到此电脑的 Antigravity 汉化记录。";
-            return;
-        }
-        // 需要联网时优先用手填地址。有缓存时允许离线恢复，也为缓存校验失败时保留下载地址。
-        bool needsProxy = install || !localization.HasRestorePackage;
+        // 社区汉化可直接用原版备份离线恢复，旧版仅在对应工具包缺失时联网。
+        bool needsProxy = install || await Task.Run(() => localization.RestoreNeedsProxy(exe));
         string address = needsProxy ? await ResolveProxyAsync(true) : Network.Parse(proxyAddress.Text);
         if (needsProxy && address == null)
             return;
@@ -361,7 +356,7 @@ internal sealed class LauncherForm : Form
         }
         if (install)
         {
-            // 上游组件只处理本地汉化，完成后沿用当前共享代理启动桌面版。
+            // 汉化完成后仍由启动器按共享代理设置启动桌面版。
             status.Text = "中文已安装，正在带代理启动 Antigravity…";
             await LaunchAsync(0);
             status.Text = "中文 " + version + " 已安装。 " + status.Text;

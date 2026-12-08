@@ -55,7 +55,13 @@ async function adaptInstall() {
     '    if (restored.status !== 0) throw new Error("未完成恢复，已停止更新。");\n' +
     '    const updated = spawnSync(process.execPath, [path.join(projectRoot, "scripts/auto-follow-update.mjs")], { stdio: "inherit", windowsHide: true });\n' +
     '    process.exit(updated.status ?? 1);';
-  source = replaceOnce(source, reinstall, '    throw new Error("已有汉化与当前词库不一致，请先恢复英文，再安装中文。");');
+  // 上游新版会转发重启参数，两种已知写法都由启动器接管恢复与回滚。
+  const reinstallWithArgs = reinstall.replace('"scripts/auto-follow-update.mjs")]',
+    '"scripts/auto-follow-update.mjs"), ...process.argv.slice(2)]');
+  const reinstallMatches = [reinstall, reinstallWithArgs].filter(block => source.includes(block));
+  if (reinstallMatches.length !== 1)
+    throw new Error("上游汉化组件的重装流程结构不符，已停止。");
+  source = replaceOnce(source, reinstallMatches[0], '    throw new Error("已有汉化与当前词库不一致，请先恢复英文，再安装中文。");');
   source = replaceOnce(source, "await gracefulCloseAntigravity({ owned: closeOwnedMode });",
     "if ((await clientProcesses()).length) throw new Error(" + JSON.stringify(closedMessage) + ");");
   await writeFile(target, source, "utf8");

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
@@ -13,14 +14,15 @@ using System.Web.Script.Serialization;
 
 internal sealed class AntigravityLocalization
 {
-    private const string LatestUrl = "https://api.github.com/repos/Ace2025001/antigravity-desktop-zhcn/releases/latest";
-    private const string ReleaseRoot = "https://github.com/Ace2025001/antigravity-desktop-zhcn/releases/";
-    private const string AssetName = "Antigravity-Windows+Mac.zip";
+    private const string LegacyReleaseRoot = "https://github.com/Ace2025001/antigravity-desktop-zhcn/releases/";
+    private const string CommunityReleases = "https://api.github.com/repos/antigravity-cn-community/Antigravity-Chinese-Localization/releases";
+    private const string CommunityReleaseRoot = "https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization/releases/";
+    private const string CommunityAsset = "app.asar";
     private const int MetadataLimit = 1024 * 1024;
     private const long ArchiveLimit = 256L * 1024 * 1024;
-    // 旧测试版的恢复依赖这一组摘要。API 拒绝查询时，也可在发布页确认此版本仍为最新后使用。
+    // 早期安装记录缺少发行包信息，恢复时仍使用原来的固定版本。
     private static readonly Package Legacy = new Package("v3.1.9",
-        "sha256:20b4bd349e08a99da40836a7225025d14acbf2f10ee4e2cf867bb9761067e2be", 73615348);
+        "sha256:20b4bd349e08a99da40836a7225025d14acbf2f10ee4e2cf867bb9761067e2be", 73615348, false);
     private const string PackageRoot = "antigravity汉化包/";
     private const string Language = PackageRoot + "语言包/";
     private const string Runtime = PackageRoot + "win启动/配套程序/";
@@ -51,63 +53,255 @@ internal sealed class AntigravityLocalization
         }
     }
 
-    internal bool HasRestoreState { get { return File.Exists(InstallStateFile); } }
-
-    internal bool HasRestorePackage
+    internal bool RestoreNeedsProxy(string exe)
     {
-        get { return HasRestoreState && File.Exists(PackagePath(ReadInstalledPackage())); }
+        InstallMetadata state = ReadLegacyState(exe);
+        if (state == null || !string.Equals(HashFile(AsarPath(exe)), state.patchedAsarSha256, StringComparison.OrdinalIgnoreCase))
+            return false;
+        Package package = LegacyPackage(state);
+        return !IsVerifiedPackage(PackagePath(package), package);
     }
 
     internal string Apply(string exe, string proxy, bool install, IProgress<string> progress)
     {
-        return ApplyPackage(exe, proxy, install, progress, null);
-    }
-
-    private string ApplyPackage(string exe, string proxy, bool install, IProgress<string> progress, Package package)
-    {
         Directory.CreateDirectory(cache);
         using (FileStream operation = AcquireLock())
         {
-            if (LaunchTarget.DesktopIsRunning(Service.All[0], exe))
-                throw new InvalidOperationException("请先彻底退出 Antigravity，再进行汉化或恢复。");
-            if (package == null)
+            EnsureClosed(exe);
+            string asar = AsarPath(exe);
+            string hash = HashFile(asar);
+            string records = CommunityRecords(asar);
+            CommunityRecord community = ReadCommunityRecord(records, hash);
+            InstallMetadata legacy = ReadLegacyState(exe);
+            if (legacy != null && !string.Equals(legacy.patchedAsarSha256, hash, StringComparison.OrdinalIgnoreCase))
+                legacy = null;
+            if (install)
+                return InstallCommunity(exe, asar, hash, records, community, legacy, proxy, progress);
+            if (community != null)
             {
-                if (install)
-                {
-                    progress.Report("正在检查上游最新正式版汉化包…");
-                    package = CheckLatest(proxy, progress);
-                }
-                else
-                    package = ReadInstalledPackage();
+                progress.Report("正在校验备份并恢复英文…");
+                ReplaceAsar(exe, asar, hash, BackupPath(records, community.originalHash), community.originalHash);
+                return community.tag;
             }
-            string archive = PackagePath(package);
-            if (!IsVerifiedPackage(archive, package))
-                DownloadPackage(archive, proxy, progress, package);
-            else if (install)
-                progress.Report("已校验 " + package.Tag + " 汉化包缓存。");
+            if (legacy != null)
+                return RestoreLegacy(exe, proxy, progress, legacy);
+            throw new InvalidOperationException("没有找到与当前 Antigravity 安装匹配的汉化记录。");
+        }
+    }
 
-            // 每次从验过哈希的原始归档解包，避免执行上一次留下的临时程序。
-            string staging = Path.Combine(cache, "run-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(staging);
+    private string RestoreLegacy(string exe, string proxy, IProgress<string> progress, InstallMetadata state)
+    {
+        Package package = LegacyPackage(state);
+        string archive = PackagePath(package);
+        if (!IsVerifiedPackage(archive, package))
+            DownloadPackage(archive, proxy, progress, package);
+        string staging = Path.Combine(cache, "run-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(staging);
+        try
+        {
+            progress.Report("正在校验旧版汉化的原版备份…");
+            ExtractWindowsPackage(staging, archive, package);
+            EnsureClosed(exe);
+            RunBridge(staging, exe, package);
+            return package.Tag;
+        }
+        finally
+        {
+            // 只清理本次生成的运行目录，保留安装状态与备份。
+            try { Directory.Delete(staging, true); }
+            catch (IOException) {}
+            catch (UnauthorizedAccessException) {}
+        }
+    }
+
+    private string InstallCommunity(string exe, string asar, string hash, string records, CommunityRecord community,
+        InstallMetadata legacy, string proxy, IProgress<string> progress)
+    {
+        string version = ReadAsarVersion(asar);
+        if (community == null && legacy == null &&
+            (ReadAsarText(asar, "dist/preload.js", true).Contains("Antigravity 2.0 Chinese Localization Engine") ||
+             ReadAsarText(asar, "dist/customScheme.js", true).Contains("agy_zhcn_ui_main.js")))
+            throw new InvalidOperationException("检测到缺少安装记录的汉化，请先用原汉化工具恢复英文。");
+
+        progress.Report("正在查找适配 Antigravity " + version + " 的社区汉化包…");
+        Package package = FindCommunityPackage(version, proxy);
+        string patch = PackagePath(package);
+        if (!IsVerifiedPackage(patch, package))
+            DownloadPackage(patch, proxy, progress, package);
+        if (ReadAsarVersion(patch) != version)
+            throw new IOException("社区汉化包内部版本与当前客户端不一致，已停止安装。");
+        if (hash == package.Hash && community == null)
+            throw new InvalidOperationException("当前已是社区汉化，但缺少原版备份记录，请先用原汉化工具恢复英文。");
+
+        string originalHash = community == null ? hash : community.originalHash;
+        if (legacy != null)
+        {
+            if (!IsHash(legacy.originalAsarSha256))
+                throw new IOException("旧版汉化的原版备份记录无效。");
+            originalHash = legacy.originalAsarSha256.ToLowerInvariant();
+            RestoreLegacy(exe, proxy, progress, legacy);
+            hash = originalHash;
+        }
+
+        Directory.CreateDirectory(records);
+        string backup = BackupPath(records, originalHash);
+        if (community == null && !File.Exists(backup))
+        {
+            string pending = SiblingTempPath(backup);
             try
             {
-                progress.Report("正在校验并解包 Windows 汉化组件…");
-                ExtractWindowsPackage(staging, archive, package);
-                progress.Report(install ? "正在离线安装中文并校验备份…" : "正在校验备份并恢复英文…");
-                RunBridge(staging, exe, install, package);
+                CopyVerified(asar, pending, originalHash);
+                File.Move(pending, backup);
             }
-            finally
-            {
-                // 这里只清理本次创建的直接子目录，汉化状态与原版备份均由上游保留。
-                if (string.Equals(Path.GetDirectoryName(Path.GetFullPath(staging)), cache, StringComparison.OrdinalIgnoreCase))
-                {
-                    try { Directory.Delete(staging, true); }
-                    catch (IOException) {}
-                    catch (UnauthorizedAccessException) {}
-                }
-            }
+            finally { File.Delete(pending); }
         }
+        if (HashFile(backup) != originalHash)
+            throw new IOException("原版资源备份校验失败，已停止安装。");
+        if (hash == package.Hash)
+            return package.Tag;
+
+        // 记录以实际资源的哈希为键，在替换前写好，意外退出时只会命中已生效的版本。
+        string record = Path.Combine(records, package.Hash + ".json");
+        string next = SiblingTempPath(record);
+        try
+        {
+            File.WriteAllText(next, new JavaScriptSerializer().Serialize(new CommunityRecord
+                { tag = package.Tag, originalHash = originalHash }), Encoding.UTF8);
+            if (File.Exists(record))
+                File.Replace(next, record, null);
+            else
+                File.Move(next, record);
+            progress.Report("正在安装社区汉化 " + package.Tag + "…");
+            ReplaceAsar(exe, asar, hash, patch, package.Hash);
+        }
+        finally { File.Delete(next); }
         return package.Tag;
+    }
+
+    private static void ReplaceAsar(string exe, string asar, string currentHash, string source, string sourceHash)
+    {
+        string pending = SiblingTempPath(asar);
+        try
+        {
+            CopyVerified(source, pending, sourceHash);
+            if (HashFile(asar) != currentHash)
+                throw new IOException("Antigravity 资源在准备期间发生变化，请重试。");
+            EnsureClosed(exe);
+            File.Replace(pending, asar, null);
+            if (HashFile(asar) != sourceHash)
+                throw new IOException("替换后的 Antigravity 资源校验失败。");
+        }
+        finally { File.Delete(pending); }
+    }
+
+    private static string SiblingTempPath(string target)
+    {
+        // 保持同目录原子替换，并避免在哈希文件名之后继续增加路径长度。
+        return Path.Combine(Path.GetDirectoryName(target), Path.GetRandomFileName());
+    }
+
+    private static void CopyVerified(string source, string target, string hash)
+    {
+        File.Copy(source, target);
+        if (HashFile(target) != hash)
+            throw new IOException("暂存的 Antigravity 资源校验失败。");
+    }
+
+    private static void EnsureClosed(string exe)
+    {
+        if (LaunchTarget.DesktopIsRunning(Service.All[0], exe))
+            throw new InvalidOperationException("请先彻底退出 Antigravity，再进行汉化或恢复。");
+    }
+
+    private static string AsarPath(string exe)
+    {
+        return Path.Combine(Path.GetDirectoryName(exe), "resources", "app.asar");
+    }
+
+    private string CommunityRecords(string asar)
+    {
+        using (var key = new MemoryStream(Encoding.UTF8.GetBytes(Path.GetFullPath(asar).ToUpperInvariant())))
+            return Path.Combine(cache, "community-backups", HashStream(key));
+    }
+
+    private static string BackupPath(string records, string hash)
+    {
+        return Path.Combine(records, hash + ".original.asar");
+    }
+
+    private static CommunityRecord ReadCommunityRecord(string records, string hash)
+    {
+        string path = Path.Combine(records, hash + ".json");
+        if (!File.Exists(path))
+            return null;
+        var state = new JavaScriptSerializer().Deserialize<CommunityRecord>(File.ReadAllText(path, Encoding.UTF8));
+        if (state == null || !IsHash(state.originalHash) || state.originalHash == hash || string.IsNullOrEmpty(state.tag))
+            throw new IOException("社区汉化的恢复记录无效。");
+        return state;
+    }
+
+    private static string HashFile(string path)
+    {
+        using (FileStream stream = File.OpenRead(path))
+            return HashStream(stream);
+    }
+
+    private static string HashStream(Stream stream)
+    {
+        using (var sha = SHA256.Create())
+            return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
+    }
+
+    private static bool IsHash(string value)
+    {
+        return value != null && Regex.IsMatch(value, @"\A[0-9a-fA-F]{64}\z");
+    }
+
+    private static string ReadAsarVersion(string path)
+    {
+        var package = new JavaScriptSerializer().Deserialize<AsarPackage>(ReadAsarText(path, "package.json"));
+        if (package == null || package.version == null || !Regex.IsMatch(package.version, @"\A[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}\z"))
+            throw new IOException("无法确认 Antigravity 客户端版本。");
+        return package.version;
+    }
+
+    private static string ReadAsarText(string path, string entry, bool optional = false)
+    {
+        // Electron ASAR 的文件偏移从序列化文件表末尾开始，读取前限制文件表和条目大小。
+        const int entryLimit = 4 * 1024 * 1024;
+        using (var reader = new BinaryReader(File.OpenRead(path)))
+        {
+            if (reader.BaseStream.Length < 16 || reader.ReadUInt32() != 4)
+                throw new IOException("Antigravity 应用资源格式无效。");
+            uint headerSize = reader.ReadUInt32();
+            reader.ReadUInt32();
+            uint jsonSize = reader.ReadUInt32();
+            long start = 8L + headerSize;
+            if (headerSize < 8 || headerSize > MetadataLimit || jsonSize > headerSize - 8 || start > reader.BaseStream.Length)
+                throw new IOException("Antigravity 应用资源文件表无效。");
+            var table = new JavaScriptSerializer().DeserializeObject(Encoding.UTF8.GetString(reader.ReadBytes((int)jsonSize)))
+                as Dictionary<string, object>;
+            foreach (string name in entry.Split('/'))
+            {
+                object children, item;
+                if (table == null || !table.TryGetValue("files", out children) ||
+                    !(children is Dictionary<string, object>) || !((Dictionary<string, object>)children).TryGetValue(name, out item))
+                {
+                    if (optional)
+                        return "";
+                    throw new IOException("Antigravity 应用资源缺少 " + entry + "。");
+                }
+                table = item as Dictionary<string, object>;
+            }
+            object position, size;
+            long offset;
+            if (table == null || !table.TryGetValue("offset", out position) || !long.TryParse(position as string, out offset) ||
+                offset < 0 || offset > reader.BaseStream.Length - start || !table.TryGetValue("size", out size) ||
+                !(size is int) || (int)size < 0 || (int)size > entryLimit || (int)size > reader.BaseStream.Length - start - offset)
+                throw new IOException("Antigravity 应用资源条目无效。");
+            reader.BaseStream.Position = start + offset;
+            return Encoding.UTF8.GetString(reader.ReadBytes((int)size));
+        }
     }
 
     private FileStream AcquireLock()
@@ -118,78 +312,79 @@ internal sealed class AntigravityLocalization
         catch (IOException error) { throw new InvalidOperationException("另一项 Antigravity 汉化操作正在进行。", error); }
     }
 
-    private static Package CheckLatest(string proxy, IProgress<string> progress)
+    private static Package FindCommunityPackage(string version, string proxy)
     {
         if (string.IsNullOrWhiteSpace(proxy))
-            throw new InvalidOperationException("请先启动本地代理，再检查最新汉化包。");
-        try
+            throw new InvalidOperationException("请先启动本地代理，再查询匹配的汉化包。");
+        const int pageSize = 20;
+        string tag = "v" + version;
+        for (int page = 1; ; page++)
         {
-            return CheckLatestApi(proxy);
-        }
-        catch (WebException error)
-        {
-            using (var response = error.Response as HttpWebResponse)
+            var address = new Uri(CommunityReleases + "?per_page=" + pageSize + "&page=" + page);
+            ReleaseMetadata[] releases = ReadReleases(address, proxy);
+            // 三段版本对应客户端，第四段只是同一客户端的汉化修订号。
+            foreach (ReleaseMetadata release in releases.Where(item => item != null && item.draft == false &&
+                item.prerelease == false && item.assets != null && item.tag_name != null &&
+                (item.tag_name == tag || (item.tag_name.StartsWith(tag + ".", StringComparison.Ordinal) &&
+                    Regex.IsMatch(item.tag_name.Substring(tag.Length + 1), @"\A[0-9]{1,6}\z"))))
+                .OrderByDescending(item => new Version(item.tag_name.Substring(1))))
             {
-                int code = response == null ? 0 : (int)response.StatusCode;
-                if (code != 403 && code != 429)
-                    throw RequestError("查询汉化包版本", new Uri(LatestUrl), error, response);
+                ReleaseFile asset = release.assets.FirstOrDefault(file => file != null &&
+                    file.name == CommunityAsset && file.state == "uploaded" && file.size > 0 &&
+                    file.size <= ArchiveLimit && file.digest != null && file.digest.StartsWith("sha256:", StringComparison.Ordinal) &&
+                    IsHash(file.digest.Substring(7)));
+                if (asset != null)
+                    return new Package(release.tag_name, asset.digest, asset.size, true);
             }
+            if (releases.Length < pageSize)
+                break;
         }
-
-        // 仅在官方最新发布仍指向已核验的版本时回退，避免接口受限时误装旧包。
-        progress.Report("GitHub API 拒绝查询，正在通过官方发布页确认版本…");
-        var address = new Uri(ReleaseRoot + "latest");
-        using (var response = GetGitHubResponse(CreateRequest(address, proxy), "确认汉化包版本"))
-        {
-            string location = response.Headers[HttpResponseHeader.Location];
-            Uri target;
-            if (response.StatusCode != HttpStatusCode.Redirect || location == null ||
-                !Uri.TryCreate(address, location, out target) || target.AbsoluteUri != ReleaseRoot + "tag/" + Legacy.Tag)
-                throw new IOException("GitHub API 拒绝查询，且无法确认当前最新汉化包的校验信息。请切换代理节点后重试。");
-        }
-        return Legacy;
+        throw new InvalidOperationException("社区尚未提供适配 Antigravity " + version + " 的可校验正式汉化包。");
     }
 
-    private static Package CheckLatestApi(string proxy)
+    private static ReleaseMetadata[] ReadReleases(Uri address, string proxy)
     {
-        var request = CreateRequest(new Uri(LatestUrl), proxy);
+        var request = CreateRequest(address, proxy);
         request.Accept = "application/vnd.github+json";
         request.Headers["X-GitHub-Api-Version"] = "2022-11-28";
-        using (var response = (HttpWebResponse)request.GetResponse())
+        using (var response = GetGitHubResponse(request, "查询社区汉化版本"))
         using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
         {
             if (response.StatusCode != HttpStatusCode.OK)
-                throw new IOException("GitHub 未返回最新正式版信息。");
+                throw new IOException("GitHub 未返回正式版列表。");
             var text = new char[MetadataLimit + 1];
             int length = reader.ReadBlock(text, 0, text.Length);
             if (length > MetadataLimit)
                 throw new IOException("汉化包发布信息超出预期大小。");
-            ReleaseMetadata release;
-            try { release = new JavaScriptSerializer().Deserialize<ReleaseMetadata>(new string(text, 0, length)); }
+            ReleaseMetadata[] releases;
+            try { releases = new JavaScriptSerializer().Deserialize<ReleaseMetadata[]>(new string(text, 0, length)); }
             catch (ArgumentException error) { throw new IOException("GitHub 汉化包发布信息格式无效。", error); }
-            if (release == null || release.draft != false || release.prerelease != false || release.assets == null)
-                throw new IOException("没有查到有效的正式版汉化包。");
-            var assets = release.assets.Where(asset => asset != null && asset.name == AssetName && asset.state == "uploaded").ToArray();
-            if (assets.Length != 1)
-                throw new IOException("上游正式版未提供可识别的完整汉化包。");
-            return new Package(release.tag_name, assets[0].digest, assets[0].size);
+            if (releases == null)
+                throw new IOException("GitHub 汉化包发布列表无效。");
+            return releases;
         }
     }
 
-    private static Package ReadInstalledPackage()
+    private static InstallMetadata ReadLegacyState(string exe)
     {
         if (!File.Exists(InstallStateFile))
-            throw new InvalidOperationException("没有找到可恢复的 Antigravity 汉化记录。");
+            return null;
         var state = new JavaScriptSerializer().Deserialize<InstallMetadata>(File.ReadAllText(InstallStateFile, Encoding.UTF8));
-        if (state == null || state.status != "installed")
-            throw new InvalidOperationException("没有找到可恢复的 Antigravity 汉化记录。");
+        return state != null && state.status == "installed" &&
+            string.Equals(state.installRoot, Path.GetDirectoryName(exe), StringComparison.OrdinalIgnoreCase) ? state : null;
+    }
+
+    private static Package LegacyPackage(InstallMetadata state)
+    {
         // 恢复只使用安装时的工具版本，避免新版变更恢复协议。
         var installed = state.launcherRelease;
-        return installed == null ? Legacy : new Package(installed.tag, installed.digest, installed.size);
+        return installed == null ? Legacy : new Package(installed.tag, installed.digest, installed.size, false);
     }
 
     private string PackagePath(Package package)
     {
+        if (package.Community)
+            return Path.Combine(cache, "community", package.Tag + "-" + package.Hash.Substring(0, 16), CommunityAsset);
         if (package.Tag == Legacy.Tag && package.Hash == Legacy.Hash && package.Size == Legacy.Size)
             return Path.Combine(LegacyCache, "upstream.zip");
         return Path.Combine(cache, package.Tag + "-" + package.Hash.Substring(0, 16), "upstream.zip");
@@ -205,11 +400,7 @@ internal sealed class AntigravityLocalization
 
     private static bool HasExpectedHash(Stream stream, Package package)
     {
-        using (var sha = SHA256.Create())
-        {
-            string digest = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "");
-            return string.Equals(digest, package.Hash, StringComparison.OrdinalIgnoreCase);
-        }
+        return HashStream(stream) == package.Hash;
     }
 
     private static HttpWebRequest CreateRequest(Uri address, string proxy)
@@ -226,7 +417,9 @@ internal sealed class AntigravityLocalization
 
     private static HttpWebResponse OpenAsset(Package package, string proxy)
     {
-        var address = new Uri(ReleaseRoot + "download/" + package.Tag + "/" + Uri.EscapeDataString(AssetName));
+        string root = package.Community ? CommunityReleaseRoot : LegacyReleaseRoot;
+        string asset = package.Community ? CommunityAsset : "Antigravity-Windows+Mac.zip";
+        var address = new Uri(root + "download/" + package.Tag + "/" + Uri.EscapeDataString(asset));
         for (int count = 0; count < 5; count++)
         {
             var response = GetGitHubResponse(CreateRequest(address, proxy), "下载汉化包");
@@ -341,7 +534,7 @@ internal sealed class AntigravityLocalization
         }
     }
 
-    private static void RunBridge(string staging, string exe, bool install, Package package)
+    private static void RunBridge(string staging, string exe, Package package)
     {
         string node = Path.Combine(staging, "win启动", "配套程序", "node.exe");
         string language = Path.Combine(staging, "语言包");
@@ -353,7 +546,7 @@ internal sealed class AntigravityLocalization
         using (var target = new FileStream(bridge, FileMode.CreateNew, FileAccess.Write))
             embedded.CopyTo(target);
 
-        var worker = new ProcessStartInfo(node, "\"" + bridge + "\" " + (install ? "install" : "restore"))
+        var worker = new ProcessStartInfo(node, "\"" + bridge + "\" restore")
         {
             WorkingDirectory = core,
             UseShellExecute = false,
@@ -393,16 +586,29 @@ internal sealed class AntigravityLocalization
     {
         internal readonly string Tag, Hash;
         internal readonly long Size;
+        internal readonly bool Community;
 
-        internal Package(string tag, string digest, long size)
+        internal Package(string tag, string digest, long size, bool community)
         {
-            if (tag == null || !Regex.IsMatch(tag, @"\Av[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}\z") ||
+            if (tag == null || !Regex.IsMatch(tag, @"\Av[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}(\.[0-9]{1,6})?\z") ||
                 digest == null || !Regex.IsMatch(digest, @"\Asha256:[0-9a-fA-F]{64}\z") || size <= 0 || size > ArchiveLimit)
                 throw new IOException("汉化包的版本、大小或 SHA-256 摘要无效。");
             Tag = tag;
             Hash = digest.Substring(7).ToLowerInvariant();
             Size = size;
+            Community = community;
         }
+    }
+
+    private sealed class AsarPackage
+    {
+        public string version { get; set; }
+    }
+
+    private sealed class CommunityRecord
+    {
+        public string tag { get; set; }
+        public string originalHash { get; set; }
     }
 
     private sealed class ReleaseMetadata
@@ -424,6 +630,9 @@ internal sealed class AntigravityLocalization
     private sealed class InstallMetadata
     {
         public string status { get; set; }
+        public string installRoot { get; set; }
+        public string patchedAsarSha256 { get; set; }
+        public string originalAsarSha256 { get; set; }
         public InstalledRelease launcherRelease { get; set; }
     }
 

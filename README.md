@@ -17,13 +17,13 @@
 
 ## Antigravity 中文
 
-先退出 Antigravity，再点击「安装中文」。启动器通过当前共享代理查询[上游最新正式版](https://github.com/Ace2025001/antigravity-desktop-zhcn/releases/latest)。新版本从 GitHub 下载并按发布信息的 SHA-256 校验，已经缓存的同版本也会重新校验。汉化使用离线词库，关闭联网补译、对话标题翻译和后台更新。安装通过校验后，启动器通过同一代理打开 Antigravity。
+先退出 Antigravity，再点击「安装中文」。启动器读取当前客户端版本，通过共享代理在[社区汉化发布页](https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization/releases)查找适配的正式版。例如客户端 `2.38.0` 可以使用汉化包 `v2.38.0.1`。客户端版本、补丁内部版本和下载文件的 SHA-256 均通过校验后，启动器备份原版资源、离线安装，再用共享代理打开 Antigravity。
 
-GitHub API 拒绝查询时，启动器会通过官方发布页确认已知版本仍是最新，并使用内置的 SHA-256 校验。下载被拒时，错误提示会显示失败的域名。
+没有匹配的正式版时，安装会停止并显示客户端版本。客户端更新后可以重新点击「安装中文」匹配新版本。
 
-退出 Antigravity 后可点击「恢复英文」。恢复会用安装时的汉化组件核对当前应用资源和原版备份。新版组件的结构不兼容时，启动器会停止，并保留已安装的汉化。
+退出 Antigravity 后可点击「恢复英文」。社区汉化通过校验本机备份离线恢复。启动器仍能恢复此前安装的旧版汉化，切换到社区版时会先验证新包，再恢复旧版汉化对应的原版资源。
 
-汉化组件来自 [Antigravity Desktop ZHCN](https://github.com/Ace2025001/antigravity-desktop-zhcn)，采用 MIT 许可，版权和许可声明随原始汉化包保留。
+社区汉化来自 [Antigravity Chinese Localization](https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization)，旧版汉化来自 [Antigravity Desktop ZHCN](https://github.com/Ace2025001/antigravity-desktop-zhcn)。两个项目均以 MIT 许可发布。
 
 切换代理时，请从托盘彻底退出已经打开的桌面应用，再从启动器打开。桌面应用若把登录交给默认浏览器，该浏览器也需要能访问登录站点。
 
