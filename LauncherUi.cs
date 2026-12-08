@@ -99,6 +99,7 @@ internal sealed class LauncherForm : Form
     private readonly AntigravityLocalization localization = AntigravityLocalization.ForCurrentUser();
     private bool busy;
     private bool changingLanguage;
+    private bool exitRequested;
 
     internal LauncherForm()
     {
@@ -213,7 +214,45 @@ internal sealed class LauncherForm : Form
         page.Controls.Add(help, 0, 6);
 
         RefreshTargets();
+
+        var trayMenu = new ContextMenuStrip();
+        trayMenu.Items.Add("打开", null, (sender, args) => RestoreFromTray());
+        trayMenu.Items.Add("退出", null, (sender, args) =>
+        {
+            // 等待汉化完成原子替换和校验，避免退出时提前释放操作锁。
+            if (changingLanguage)
+            {
+                MessageBox.Show("请等待 Antigravity 语言操作完成后再退出。", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            exitRequested = true;
+            Close();
+        });
+        var trayIcon = new NotifyIcon { Icon = Icon, Text = Text, ContextMenuStrip = trayMenu, Visible = true };
+        trayIcon.MouseDoubleClick += (sender, args) =>
+        {
+            if (args.Button == MouseButtons.Left)
+                RestoreFromTray();
+        };
+        Resize += (sender, args) =>
+        {
+            if (WindowState == FormWindowState.Minimized)
+                Hide();
+        };
+        Disposed += (sender, args) =>
+        {
+            trayIcon.Dispose();
+            trayMenu.Dispose();
+        };
         Shown += async (sender, args) => await RunAsync(async () => { await ResolveProxyAsync(); });
+    }
+
+    private void RestoreFromTray()
+    {
+        // 先显示窗口，再退出 Windows 保留的最小化状态。
+        Show();
+        WindowState = FormWindowState.Normal;
+        Activate();
     }
 
     private void RefreshTargets()
@@ -367,9 +406,11 @@ internal sealed class LauncherForm : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        // 等待汉化进程完成原子替换和校验，避免关闭窗口时提前释放操作锁。
-        if (changingLanguage && e.CloseReason == CloseReason.UserClosing)
+        if (e.CloseReason == CloseReason.UserClosing && !exitRequested)
+        {
             e.Cancel = true;
+            Hide();
+        }
         base.OnFormClosing(e);
     }
 
