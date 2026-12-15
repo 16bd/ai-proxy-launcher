@@ -94,7 +94,7 @@ internal sealed class LauncherForm : Form
     };
     private readonly Label proxyHint = LauncherStyle.Label("", 9);
     private readonly Button test = LauncherStyle.Button("测试连接");
-    private readonly Button installChinese = LauncherStyle.Button("安装中文", width: 84);
+    private readonly Button installChinese = LauncherStyle.Button("一键汉化", width: 84);
     private readonly Button restoreEnglish = LauncherStyle.Button("恢复英文", width: 84);
     private readonly AntigravityLocalization localization = AntigravityLocalization.ForCurrentUser();
     private bool busy;
@@ -209,7 +209,7 @@ internal sealed class LauncherForm : Form
 
         status.AccessibleName = "操作状态";
         page.Controls.Add(status, 0, 5);
-        var help = LauncherStyle.Label("保持代理客户端运行。已打开的桌面应用请先彻底退出，再从这里启动。", 9);
+        var help = LauncherStyle.Label("保持 VPN 软件运行即可，无需开启 TUN 或系统代理。", 9);
         help.ForeColor = SystemInformation.HighContrast ? SystemColors.WindowText : LauncherStyle.Muted;
         page.Controls.Add(help, 0, 6);
 
@@ -373,7 +373,7 @@ internal sealed class LauncherForm : Form
         }
         if (LaunchTarget.DesktopIsRunning(app, exe))
         {
-            status.Text = "请彻底退出 Antigravity，再安装中文或恢复英文。";
+            status.Text = "请彻底退出 Antigravity，再点击「一键汉化」或「恢复英文」。";
             return;
         }
         // 社区汉化可直接用原版备份离线恢复，旧版仅在对应工具包缺失时联网。
@@ -398,7 +398,7 @@ internal sealed class LauncherForm : Form
             // 汉化完成后仍由启动器按共享代理设置启动桌面版。
             status.Text = "中文已安装，正在带代理启动 Antigravity…";
             await LaunchAsync(0);
-            status.Text = "中文 " + version + " 已安装。 " + status.Text;
+            status.Text = "已应用汉化包 " + version + "。 " + status.Text;
         }
         else
             status.Text = "已恢复 Antigravity 官方英文资源。";

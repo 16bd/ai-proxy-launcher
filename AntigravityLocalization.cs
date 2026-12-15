@@ -18,6 +18,8 @@ internal sealed class AntigravityLocalization
     private const string CommunityReleases = "https://api.github.com/repos/antigravity-cn-community/Antigravity-Chinese-Localization/releases";
     private const string CommunityReleaseRoot = "https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization/releases/";
     private const string CommunityAsset = "app.asar";
+    private const string EngineMarker = "// Antigravity 2.0 Chinese Localization Engine";
+    private const int EntryLimit = 4 * 1024 * 1024;
     private const int MetadataLimit = 1024 * 1024;
     private const long ArchiveLimit = 256L * 1024 * 1024;
     // 早期安装记录缺少发行包信息，恢复时仍使用原来的固定版本。
@@ -117,19 +119,22 @@ internal sealed class AntigravityLocalization
     private string InstallCommunity(string exe, string asar, string hash, string records, CommunityRecord community,
         InstallMetadata legacy, string proxy, IProgress<string> progress)
     {
-        string version = ReadAsarVersion(asar);
+        // 兼容早期曾整体替换资源的安装记录，始终以原版备份为准。
+        string version = ReadAsarVersion(community == null ? asar : BackupPath(records, community.originalHash));
         if (community == null && legacy == null &&
             (ReadAsarText(asar, "dist/preload.js", true).Contains("Antigravity 2.0 Chinese Localization Engine") ||
              ReadAsarText(asar, "dist/customScheme.js", true).Contains("agy_zhcn_ui_main.js")))
             throw new InvalidOperationException("检测到缺少安装记录的汉化，请先用原汉化工具恢复英文。");
 
         progress.Report("正在查找适配 Antigravity " + version + " 的社区汉化包…");
-        Package package = FindCommunityPackage(version, proxy);
+        Package package = FindCommunityPackage(version, proxy, progress);
+        if (package.ClientVersion != version)
+            progress.Report("保留客户端 " + version + "，仅使用 " + package.Tag + " 的界面翻译。");
         string patch = PackagePath(package);
         if (!IsVerifiedPackage(patch, package))
             DownloadPackage(patch, proxy, progress, package);
-        if (ReadAsarVersion(patch) != version)
-            throw new IOException("社区汉化包内部版本与当前客户端不一致，已停止安装。");
+        if (ReadAsarVersion(patch) != package.ClientVersion)
+            throw new IOException("社区汉化包内部版本与发布标签 " + package.Tag + " 不一致，已停止安装。");
         if (hash == package.Hash && community == null)
             throw new InvalidOperationException("当前已是社区汉化，但缺少原版备份记录，请先用原汉化工具恢复英文。");
 
@@ -157,25 +162,48 @@ internal sealed class AntigravityLocalization
         }
         if (HashFile(backup) != originalHash)
             throw new IOException("原版资源备份校验失败，已停止安装。");
-        if (hash == package.Hash)
-            return package.Tag;
+        if (ReadAsarVersion(backup) != version)
+            throw new IOException("原版备份的客户端版本不一致，已停止安装。");
 
+        string localized = null;
+        try
+        {
+            string targetHash = package.Hash;
+            if (package.ClientVersion != version)
+            {
+                // 跨版本时绝不安装其他版本的整包。每次从原版生成，避免重复叠加翻译。
+                localized = SiblingTempPath(backup);
+                progress.Report("正在为 Antigravity " + version + " 合并 " + package.Tag + " 的界面翻译…");
+                targetHash = BuildLocalizedAsar(backup, originalHash, patch, package, localized);
+                patch = localized;
+            }
+            if (ReadAsarVersion(patch) != version)
+                throw new IOException("汉化后的资源与原版客户端版本不一致，已停止安装。");
+            if (hash != targetHash)
+                InstallAsar(exe, asar, hash, records, originalHash, patch, targetHash, package.Tag, progress);
+            return package.Tag;
+        }
+        finally { if (localized != null) File.Delete(localized); }
+    }
+
+    private static void InstallAsar(string exe, string asar, string hash, string records, string originalHash,
+        string patch, string targetHash, string tag, IProgress<string> progress)
+    {
         // 记录以实际资源的哈希为键，在替换前写好，意外退出时只会命中已生效的版本。
-        string record = Path.Combine(records, package.Hash + ".json");
+        string record = Path.Combine(records, targetHash + ".json");
         string next = SiblingTempPath(record);
         try
         {
             File.WriteAllText(next, new JavaScriptSerializer().Serialize(new CommunityRecord
-                { tag = package.Tag, originalHash = originalHash }), Encoding.UTF8);
+                { tag = tag, originalHash = originalHash }), Encoding.UTF8);
             if (File.Exists(record))
                 File.Replace(next, record, null);
             else
                 File.Move(next, record);
-            progress.Report("正在安装社区汉化 " + package.Tag + "…");
-            ReplaceAsar(exe, asar, hash, patch, package.Hash);
+            progress.Report("正在安装社区汉化 " + tag + "…");
+            ReplaceAsar(exe, asar, hash, patch, targetHash);
         }
         finally { File.Delete(next); }
-        return package.Tag;
     }
 
     private static void ReplaceAsar(string exe, string asar, string currentHash, string source, string sourceHash)
@@ -265,42 +293,138 @@ internal sealed class AntigravityLocalization
         return package.version;
     }
 
+    private static Dictionary<string, object> ReadAsarHeader(BinaryReader reader)
+    {
+        // Electron ASAR 的文件偏移从序列化文件表末尾开始。
+        if (reader.BaseStream.Length < 16 || reader.ReadUInt32() != 4)
+            throw new IOException("Antigravity 应用资源格式无效。");
+        uint headerSize = reader.ReadUInt32();
+        reader.ReadUInt32();
+        uint jsonSize = reader.ReadUInt32();
+        long start = 8L + headerSize;
+        if (headerSize < 8 || headerSize > MetadataLimit || jsonSize > headerSize - 8 || start > reader.BaseStream.Length)
+            throw new IOException("Antigravity 应用资源文件表无效。");
+        var table = new JavaScriptSerializer().DeserializeObject(Encoding.UTF8.GetString(reader.ReadBytes((int)jsonSize)))
+            as Dictionary<string, object>;
+        if (table == null)
+            throw new IOException("Antigravity 应用资源文件表无效。");
+        reader.BaseStream.Position = start;
+        return table;
+    }
+
+    private static Dictionary<string, object> FindAsarEntry(Dictionary<string, object> table, string entry, bool optional)
+    {
+        foreach (string name in entry.Split('/'))
+        {
+            object children, item;
+            if (table == null || !table.TryGetValue("files", out children) ||
+                !(children is Dictionary<string, object>) || !((Dictionary<string, object>)children).TryGetValue(name, out item))
+            {
+                if (optional)
+                    return null;
+                throw new IOException("Antigravity 应用资源缺少 " + entry + "。");
+            }
+            table = item as Dictionary<string, object>;
+        }
+        if (table == null)
+            throw new IOException("Antigravity 应用资源条目无效。");
+        return table;
+    }
+
+    private static byte[] ReadAsarEntry(BinaryReader reader, long start, Dictionary<string, object> entry)
+    {
+        object position, size;
+        long offset;
+        if (!entry.TryGetValue("offset", out position) || !long.TryParse(position as string, out offset) ||
+            offset < 0 || offset > reader.BaseStream.Length - start || !entry.TryGetValue("size", out size) ||
+            !(size is int) || (int)size < 0 || (int)size > EntryLimit || (int)size > reader.BaseStream.Length - start - offset)
+            throw new IOException("Antigravity 应用资源条目无效。");
+        reader.BaseStream.Position = start + offset;
+        return reader.ReadBytes((int)size);
+    }
+
     private static string ReadAsarText(string path, string entry, bool optional = false)
     {
-        // Electron ASAR 的文件偏移从序列化文件表末尾开始，读取前限制文件表和条目大小。
-        const int entryLimit = 4 * 1024 * 1024;
         using (var reader = new BinaryReader(File.OpenRead(path)))
         {
-            if (reader.BaseStream.Length < 16 || reader.ReadUInt32() != 4)
-                throw new IOException("Antigravity 应用资源格式无效。");
-            uint headerSize = reader.ReadUInt32();
-            reader.ReadUInt32();
-            uint jsonSize = reader.ReadUInt32();
-            long start = 8L + headerSize;
-            if (headerSize < 8 || headerSize > MetadataLimit || jsonSize > headerSize - 8 || start > reader.BaseStream.Length)
-                throw new IOException("Antigravity 应用资源文件表无效。");
-            var table = new JavaScriptSerializer().DeserializeObject(Encoding.UTF8.GetString(reader.ReadBytes((int)jsonSize)))
-                as Dictionary<string, object>;
-            foreach (string name in entry.Split('/'))
+            var file = FindAsarEntry(ReadAsarHeader(reader), entry, optional);
+            return file == null ? "" : Encoding.UTF8.GetString(ReadAsarEntry(reader, reader.BaseStream.Position, file));
+        }
+    }
+
+    private static byte[] ExtractTranslationEngine(string patch)
+    {
+        string script = ReadAsarText(patch, "dist/preload.js");
+        string begin = EngineMarker + " Enhanced";
+        string end = EngineMarker + " End";
+        int index = script.IndexOf(begin, StringComparison.Ordinal);
+        if (index < 0 || (index > 0 && script[index - 1] != '\n') ||
+            script.LastIndexOf(begin, StringComparison.Ordinal) != index || !script.TrimEnd().EndsWith(end, StringComparison.Ordinal))
+            throw new IOException("无法单独提取社区界面翻译，已保留原客户端。");
+        string engine = script.Substring(index).TrimEnd();
+        if (!engine.Substring(begin.Length).TrimStart().StartsWith("(function() {", StringComparison.Ordinal) ||
+            !engine.Contains("const dictionary = {") || !engine.Contains("window.__agyDomTranslatorInitialized") ||
+            !engine.Contains("startObserver();") || engine.IndexOf(end, StringComparison.Ordinal) != engine.Length - end.Length)
+            throw new IOException("社区界面翻译结构不兼容，已停止安装。");
+        return Encoding.UTF8.GetBytes("\n;\n" + engine + "\n");
+    }
+
+    private static string BuildLocalizedAsar(string backup, string originalHash, string patch, Package package, string target)
+    {
+        // 生成期间保持只读句柄，保证参与合并的文件就是通过校验的原版和汉化包。
+        using (var source = File.OpenRead(backup))
+        using (var verified = File.OpenRead(patch))
+        using (var reader = new BinaryReader(source))
+        using (var additions = new MemoryStream())
+        {
+            if (HashStream(source) != originalHash || !HasExpectedHash(verified, package))
+                throw new IOException("原版资源或汉化包发生变化，已停止安装。");
+            byte[] engine = ExtractTranslationEngine(patch);
+            source.Position = 0;
+            var table = ReadAsarHeader(reader);
+            long start = source.Position;
+            // 保留原数据区及所有其他条目的偏移，只让预加载脚本指向追加的本机脚本和翻译引擎。
+            foreach (string name in new[] { "dist/preload.js", "dist/ideInstall/wizardPreload.js" })
             {
-                object children, item;
-                if (table == null || !table.TryGetValue("files", out children) ||
-                    !(children is Dictionary<string, object>) || !((Dictionary<string, object>)children).TryGetValue(name, out item))
-                {
-                    if (optional)
-                        return "";
-                    throw new IOException("Antigravity 应用资源缺少 " + entry + "。");
-                }
-                table = item as Dictionary<string, object>;
+                var entry = FindAsarEntry(table, name, name != "dist/preload.js");
+                if (entry == null)
+                    continue;
+                byte[] original = ReadAsarEntry(reader, start, entry);
+                if (original.Length == 0 || original.Length + engine.Length > EntryLimit ||
+                    Encoding.UTF8.GetString(original).Contains(EngineMarker))
+                    throw new IOException("原版预加载脚本不适合合并界面翻译，已停止安装。");
+                byte[] localized = original.Concat(engine).ToArray();
+                string digest;
+                using (var content = new MemoryStream(localized))
+                    digest = HashStream(content);
+                entry["offset"] = (source.Length - start + additions.Length).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                entry["size"] = localized.Length;
+                // 脚本限制为一个 4 MiB 分块，整文件摘要同时也是唯一的分块摘要。
+                entry["integrity"] = new { algorithm = "SHA256", hash = digest, blockSize = EntryLimit, blocks = new[] { digest } };
+                additions.Write(localized, 0, localized.Length);
             }
-            object position, size;
-            long offset;
-            if (table == null || !table.TryGetValue("offset", out position) || !long.TryParse(position as string, out offset) ||
-                offset < 0 || offset > reader.BaseStream.Length - start || !table.TryGetValue("size", out size) ||
-                !(size is int) || (int)size < 0 || (int)size > entryLimit || (int)size > reader.BaseStream.Length - start - offset)
-                throw new IOException("Antigravity 应用资源条目无效。");
-            reader.BaseStream.Position = start + offset;
-            return Encoding.UTF8.GetString(reader.ReadBytes((int)size));
+
+            byte[] json = Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(table));
+            int padding = (4 - json.Length % 4) % 4;
+            int headerSize = 8 + json.Length + padding;
+            if (headerSize > MetadataLimit || 8L + headerSize + source.Length - start + additions.Length > ArchiveLimit)
+                throw new IOException("合并后的客户端资源超出预期大小。");
+            using (var writer = new BinaryWriter(new FileStream(target, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None)))
+            {
+                // ASAR 的两层 Pickle 头均为小端整数，文件表按四字节对齐。
+                writer.Write(4);
+                writer.Write(headerSize);
+                writer.Write(headerSize - 4);
+                writer.Write(json.Length);
+                writer.Write(json);
+                writer.Write(new byte[padding]);
+                source.Position = start;
+                source.CopyTo(writer.BaseStream);
+                additions.WriteTo(writer.BaseStream);
+                writer.Flush();
+                writer.BaseStream.Position = 0;
+                return HashStream(writer.BaseStream);
+            }
         }
     }
 
@@ -312,34 +436,120 @@ internal sealed class AntigravityLocalization
         catch (IOException error) { throw new InvalidOperationException("另一项 Antigravity 汉化操作正在进行。", error); }
     }
 
-    private static Package FindCommunityPackage(string version, string proxy)
+    private static Package FindCommunityPackage(string version, string proxy, IProgress<string> progress)
     {
         if (string.IsNullOrWhiteSpace(proxy))
             throw new InvalidOperationException("请先启动本地代理，再查询匹配的汉化包。");
+        try { return SelectCommunityPackage(version, ReadCommunityPages(proxy)); }
+        catch (ReleaseApiLimitedException)
+        {
+            // 即使在翻页途中受限，也从第一页重新匹配，避免遗漏更合适的版本。
+            progress.Report("GitHub 接口访问受限，正在通过社区发布页查询汉化包…");
+            Package package = SelectCommunityPackage(version, ReadReleaseWebPages(proxy, progress));
+            string assets = ReadReleaseText(CreateRequest(new Uri(CommunityReleaseRoot + "expanded_assets/" + package.Tag), proxy));
+            VerifyWebAsset(package, assets);
+            return package;
+        }
+    }
+
+    private sealed class ReleaseApiLimitedException : IOException {}
+
+    private static void VerifyWebAsset(Package package, string assets)
+    {
+        // 按完整下载路径定位附件，只核对同一行内的摘要，避免误用 app.asar.ready 等附件。
+        string path = new Uri(CommunityReleaseRoot + "download/" + package.Tag + "/" + CommunityAsset).AbsolutePath;
+        foreach (Match row in Regex.Matches(assets, @"<li\b[^>]*>.*?</li>", RegexOptions.Singleline))
+        {
+            if (!row.Value.Contains("href=\"" + path + "\""))
+                continue;
+            Match digest = Regex.Match(row.Value, @">\s*sha256:([0-9a-fA-F]{64})\s*<");
+            if (digest.Success && string.Equals(digest.Groups[1].Value, package.Hash, StringComparison.OrdinalIgnoreCase))
+                return;
+            break;
+        }
+        throw new IOException("无法核对社区发布页与 GitHub 附件的 SHA-256，已停止安装。");
+    }
+
+    private static IEnumerable<ReleaseMetadata[]> ReadReleaseWebPages(string proxy, IProgress<string> progress)
+    {
+        string root = CommunityReleaseRoot.TrimEnd('/');
+        for (int page = 1; ; page++)
+        {
+            if (page > 1)
+                progress.Report("正在查找匹配的社区汉化包（发布页第 " + page + " 页）…");
+            var request = CreateRequest(new Uri(root + "?page=" + page), proxy);
+            request.Headers[HttpRequestHeader.AcceptLanguage] = "en";
+            string html = ReadReleaseText(request);
+            yield return ParseReleasePage(html);
+            if (!html.Contains("rel=\"next\"") || !html.Contains("/releases?page=" + (page + 1) + "\""))
+                yield break;
+        }
+    }
+
+    private static ReleaseMetadata[] ParseReleasePage(string html)
+    {
+        var releases = new List<ReleaseMetadata>();
+        // 每个发布区块单独提取 app.asar 所在行的精确字节数和摘要，不使用网页上的四舍五入大小。
+        foreach (Match section in Regex.Matches(html, @"<section\b[^>]*\bid=""release-([^""]+)""[^>]*>(.*?)</section>", RegexOptions.Singleline))
+        {
+            string tag = section.Groups[1].Value;
+            string body = section.Groups[2].Value;
+            if (!Package.IsValidTag(tag) || Regex.IsMatch(body, @">\s*(Pre-release|Draft)\s*<", RegexOptions.IgnoreCase) ||
+                !body.Contains(CommunityReleaseRoot + "expanded_assets/" + tag + "\""))
+                continue;
+            Match row = Regex.Match(body, @"<code>app\.asar</code></strong></td>\s*" +
+                @"<td\b[^>]*>[^<]*\(([0-9,]+) 字节\)</td>\s*<td\b[^>]*><code>([0-9a-fA-F]{64})</code></td>");
+            long size;
+            if (!row.Success || !long.TryParse(row.Groups[1].Value.Replace(",", ""), out size))
+                continue;
+            releases.Add(new ReleaseMetadata {
+                tag_name = tag, draft = false, prerelease = false,
+                assets = new[] { new ReleaseFile { name = CommunityAsset, state = "uploaded", size = size,
+                    digest = "sha256:" + row.Groups[2].Value } }
+            });
+        }
+        return releases.ToArray();
+    }
+
+    private static IEnumerable<ReleaseMetadata[]> ReadCommunityPages(string proxy)
+    {
         const int pageSize = 20;
-        string tag = "v" + version;
         for (int page = 1; ; page++)
         {
             var address = new Uri(CommunityReleases + "?per_page=" + pageSize + "&page=" + page);
             ReleaseMetadata[] releases = ReadReleases(address, proxy);
-            // 三段版本对应客户端，第四段只是同一客户端的汉化修订号。
+            yield return releases;
+            if (releases.Length < pageSize)
+                yield break;
+        }
+    }
+
+    private static Package SelectCommunityPackage(string version, IEnumerable<ReleaseMetadata[]> pages)
+    {
+        Package latest = null;
+        foreach (ReleaseMetadata[] releases in pages)
+        {
+            // 优先匹配客户端。只有翻完所有页仍未匹配时，才使用版本号最高的正式包。
             foreach (ReleaseMetadata release in releases.Where(item => item != null && item.draft == false &&
-                item.prerelease == false && item.assets != null && item.tag_name != null &&
-                (item.tag_name == tag || (item.tag_name.StartsWith(tag + ".", StringComparison.Ordinal) &&
-                    Regex.IsMatch(item.tag_name.Substring(tag.Length + 1), @"\A[0-9]{1,6}\z"))))
+                item.prerelease == false && item.assets != null && Package.IsValidTag(item.tag_name))
                 .OrderByDescending(item => new Version(item.tag_name.Substring(1))))
             {
                 ReleaseFile asset = release.assets.FirstOrDefault(file => file != null &&
                     file.name == CommunityAsset && file.state == "uploaded" && file.size > 0 &&
                     file.size <= ArchiveLimit && file.digest != null && file.digest.StartsWith("sha256:", StringComparison.Ordinal) &&
                     IsHash(file.digest.Substring(7)));
-                if (asset != null)
-                    return new Package(release.tag_name, asset.digest, asset.size, true);
+                if (asset == null)
+                    continue;
+                var package = new Package(release.tag_name, asset.digest, asset.size, true);
+                if (package.ClientVersion == version)
+                    return package;
+                if (latest == null || package.ReleaseVersion > latest.ReleaseVersion)
+                    latest = package;
             }
-            if (releases.Length < pageSize)
-                break;
         }
-        throw new InvalidOperationException("社区尚未提供适配 Antigravity " + version + " 的可校验正式汉化包。");
+        if (latest == null)
+            throw new InvalidOperationException("未找到可校验的社区正式汉化包，无法汉化 Antigravity " + version + "。");
+        return latest;
     }
 
     private static ReleaseMetadata[] ReadReleases(Uri address, string proxy)
@@ -347,6 +557,18 @@ internal sealed class AntigravityLocalization
         var request = CreateRequest(address, proxy);
         request.Accept = "application/vnd.github+json";
         request.Headers["X-GitHub-Api-Version"] = "2022-11-28";
+        string text = ReadReleaseText(request);
+        ReleaseMetadata[] releases;
+        try { releases = new JavaScriptSerializer().Deserialize<ReleaseMetadata[]>(text); }
+        catch (ArgumentException error) { throw new IOException("GitHub 汉化包发布信息格式无效。", error); }
+        if (releases == null)
+            throw new IOException("GitHub 汉化包发布列表无效。");
+        return releases;
+    }
+
+    private static string ReadReleaseText(HttpWebRequest request)
+    {
+        request.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
         using (var response = GetGitHubResponse(request, "查询社区汉化版本"))
         using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
         {
@@ -356,12 +578,7 @@ internal sealed class AntigravityLocalization
             int length = reader.ReadBlock(text, 0, text.Length);
             if (length > MetadataLimit)
                 throw new IOException("汉化包发布信息超出预期大小。");
-            ReleaseMetadata[] releases;
-            try { releases = new JavaScriptSerializer().Deserialize<ReleaseMetadata[]>(new string(text, 0, length)); }
-            catch (ArgumentException error) { throw new IOException("GitHub 汉化包发布信息格式无效。", error); }
-            if (releases == null)
-                throw new IOException("GitHub 汉化包发布列表无效。");
-            return releases;
+            return new string(text, 0, length);
         }
     }
 
@@ -444,7 +661,12 @@ internal sealed class AntigravityLocalization
         catch (WebException error)
         {
             using (var response = error.Response as HttpWebResponse)
+            {
+                if (request.RequestUri.Host == "api.github.com" && response != null &&
+                    (response.StatusCode == HttpStatusCode.Forbidden || (int)response.StatusCode == 429))
+                    throw new ReleaseApiLimitedException();
                 throw RequestError(stage, request.RequestUri, error, response);
+            }
         }
     }
 
@@ -587,13 +809,22 @@ internal sealed class AntigravityLocalization
         internal readonly string Tag, Hash;
         internal readonly long Size;
         internal readonly bool Community;
+        internal readonly Version ReleaseVersion;
+        // 前三段对应客户端，第四段仅表示汉化修订号。
+        internal string ClientVersion { get { return ReleaseVersion.ToString(3); } }
+
+        internal static bool IsValidTag(string tag)
+        {
+            return tag != null && Regex.IsMatch(tag, @"\Av[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}(\.[0-9]{1,6})?\z");
+        }
 
         internal Package(string tag, string digest, long size, bool community)
         {
-            if (tag == null || !Regex.IsMatch(tag, @"\Av[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}(\.[0-9]{1,6})?\z") ||
+            if (!IsValidTag(tag) ||
                 digest == null || !Regex.IsMatch(digest, @"\Asha256:[0-9a-fA-F]{64}\z") || size <= 0 || size > ArchiveLimit)
                 throw new IOException("汉化包的版本、大小或 SHA-256 摘要无效。");
             Tag = tag;
+            ReleaseVersion = new Version(tag.Substring(1));
             Hash = digest.Substring(7).ToLowerInvariant();
             Size = size;
             Community = community;

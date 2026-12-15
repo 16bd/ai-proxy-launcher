@@ -1,40 +1,55 @@
-# AI 代理启动器
+# AI 代理启动器 · 一键汉化 Antigravity
 
-适用于 Windows 10 和 Windows 11。从 [Releases](https://github.com/16bd/ai-proxy-launcher/releases/latest) 下载 `AIProxyLauncher-Desktop.exe`，双击即可使用。
+**免开 TUN，免开系统代理。** 配好节点后，平时只需启动 VPN 软件，再从这里打开 Antigravity、ChatGPT 或 Claude 桌面版。
 
-## 首次使用
+**[下载 Windows 版](https://github.com/16bd/ai-proxy-launcher/releases/latest/download/AIProxyLauncher-Desktop.exe)**　·　[查看更新记录](https://github.com/16bd/ai-proxy-launcher/releases)　·　Windows 10 / 11，单文件免安装
 
-1. 在 v2rayN、Clash 等代理客户端中选择可用节点，保持客户端运行，并关闭 TUN。
-2. 打开启动器。自动识别会优先验证 Windows 曾经使用的本地代理，再检查常见的 HTTP 或混合端口。启动器也会依次检查 `10808`、`7890`、`7897` 和 `10809`。
-3. 未识别到代理，或需要换一个地址时，在「共享代理」填写客户端的 HTTP 或混合端口，例如 `127.0.0.1:7890` 或 `http://127.0.0.1:7890`。清空地址后，下次测试或启动会重新自动识别。
-4. 点击「测试连接」检查三个服务的 HTTPS 探测地址，然后启动所需的桌面应用。服务探测通过后，可以在应用内继续完成登录。
+![启动器界面示例，Antigravity 一行提供一键汉化、恢复英文和启动桌面版](launcher.png)
 
-关闭或最小化窗口后，启动器继续运行，图标只显示在任务栏通知区域。双击通知区域的启动器图标，或右键选择「打开」，即可恢复窗口。右键选择「退出」会结束启动器进程。
+## 三步用上中文界面
 
-## 桌面应用
+1. **启动 VPN 软件。** 使用已配置好节点的 v2rayN、Clash 等客户端，保持本地 HTTP 或混合端口可用。TUN 和 Windows 系统代理都可以关着。
+2. **双击启动器。**「共享代理」留空即可自动识别。若 Antigravity 已经打开，请先从托盘彻底退出。
+3. **点击「一键汉化」。** 启动器会自动匹配汉化包、校验文件、备份原版并安装，然后通过代理打开 Antigravity。
 
-- **Antigravity** 会在常见安装位置查找桌面程序。
-- **ChatGPT** 会读取 Windows 的软件包登记并查找实际的 `ChatGPT.exe`，也会检查常见的独立安装路径。微软商店版由 Windows 激活，保留软件包身份。
-- **Claude** 会查找 Windows 软件包和常见安装路径。安装桌面版后，可点击「测试连接」刷新检测。
+日常使用直接点「启动桌面版」即可。想切回英文，先退出 Antigravity，再点「恢复英文」。
 
-## Antigravity 中文
+## 汉化会改变客户端版本吗？
 
-先退出 Antigravity，再点击「安装中文」。启动器读取当前客户端版本，通过共享代理在[社区汉化发布页](https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization/releases)查找适配的正式版。例如客户端 `2.38.0` 可以使用汉化包 `v2.38.0.1`。客户端版本、补丁内部版本和下载文件的 SHA-256 均通过校验后，启动器备份原版资源、离线安装，再用共享代理打开 Antigravity。
+**不会。** 启动器优先选择与当前客户端匹配的社区正式包。没有对应版本时，只提取最新可校验正式包里的界面翻译脚本，合并到本机原版资源中。
 
-没有匹配的正式版时，安装会停止并显示客户端版本。客户端更新后可以重新点击「安装中文」匹配新版本。
+例如，客户端是 `2.40.1`，最新汉化包是 `v2.40.0`，汉化后客户端仍为 `2.40.1`。部分原生菜单或新增文案可能保留英文。等匹配的汉化包发布后，再点一次「一键汉化」即可。
 
-退出 Antigravity 后可点击「恢复英文」。社区汉化通过校验本机备份离线恢复。启动器仍能恢复此前安装的旧版汉化，切换到社区版时会先验证新包，再恢复旧版汉化对应的原版资源。
+- 安装前检查文件大小、SHA-256 和包内版本。无法安全提取翻译或版本不一致时会停止安装。
+- GitHub 接口返回 403 或 429 时，启动器会自动改查社区发布页，并核对发布说明和附件的 SHA-256。
+- 社区汉化可通过本机备份离线恢复。曾安装过其他版本整包的用户，可用原版备份重新汉化。启动器也保留了旧版汉化的恢复功能。
 
-社区汉化来自 [Antigravity Chinese Localization](https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization)，旧版汉化来自 [Antigravity Desktop ZHCN](https://github.com/Ace2025001/antigravity-desktop-zhcn)。两个项目均以 MIT 许可发布。
+## 代理与启动常见问题
 
-切换代理时，请从托盘彻底退出已经打开的桌面应用，再从启动器打开。桌面应用若把登录交给默认浏览器，该浏览器也需要能访问登录站点。
+**为什么不需要开系统代理？**
 
-启动器使用现有客户端的 HTTP 或混合端口。Windows 软件包接收代理启动参数，普通桌面进程同时接收代理环境变量。
+启动器把代理地址传给从这里打开的桌面应用，不修改 Windows 系统代理设置。若登录时跳转到默认浏览器，浏览器也需要能访问登录页面。
+
+**没有识别到代理怎么办？**
+
+启动器会检测 Windows 曾使用的本地代理地址，以及 `10808`、`7890`、`7897`、`10809` 等常见端口。也可以在「共享代理」中填写 VPN 软件显示的 HTTP 或混合端口，例如 `127.0.0.1:7890`，再点「测试连接」。仅提供 VPN 隧道、没有本地代理端口的软件无法直接使用。
+
+**切换代理后，已打开的应用怎么生效？**
+
+从托盘彻底退出对应应用，再从启动器打开。刚安装的桌面应用可以点击「测试连接」刷新识别结果。
+
+**关闭窗口后，在哪里找到启动器？**
+
+关闭或最小化窗口会让启动器驻留在任务栏通知区域。双击托盘图标恢复窗口，右键选择「退出」结束进程。
 
 ## 从源码构建
 
-在源码目录中运行以下 PowerShell 命令。编译使用 Windows 自带的 .NET Framework，输出同目录的 EXE。
+在源码目录中运行以下 PowerShell 命令。使用 Windows 自带的 .NET Framework 编译器，默认生成 `AIProxyLauncher.exe`。
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build.ps1
 ```
+
+## 汉化来源
+
+感谢 [Antigravity Chinese Localization](https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization) 提供社区汉化包，以及 [Antigravity Desktop ZHCN](https://github.com/Ace2025001/antigravity-desktop-zhcn) 提供旧版汉化方案。两个项目均采用 MIT 许可。
