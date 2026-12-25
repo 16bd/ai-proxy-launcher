@@ -364,18 +364,19 @@ internal sealed class LauncherForm : Form
             return;
         }
         string package = LaunchTarget.GetPackageActivationId(exe);
-        if (package != null)
+        string alias = LaunchTarget.ChatGptAlias(package);
+        if (package != null && alias == null)
         {
             // 商店版由 Windows 激活，返回的进程可能已交接，启动请求以系统激活结果为准。
             LaunchTarget.ActivatePackage(package, LaunchTarget.ProxyArguments(address));
         }
         else
         {
-            using (var launched = Process.Start(LaunchTarget.Desktop(app, exe, address)))
+            using (var launched = Process.Start(LaunchTarget.Desktop(app, alias ?? exe, address)))
             {
                 if (launched == null)
                     throw new InvalidOperationException("Windows 未能创建 " + app.Name + " 进程。");
-                // 独立安装版由启动器直接创建进程，可以检查初始化阶段的非零退出码。
+                // 直接创建的进程可以检查初始化阶段的非零退出码。
                 bool exited = await Task.Run(() => launched.WaitForExit(1600));
                 if (exited && launched.ExitCode != 0)
                 {
@@ -384,6 +385,8 @@ internal sealed class LauncherForm : Form
                 }
             }
         }
-        status.Text = "已发起 " + app.Name + " 桌面版启动  ·  " + address;
+        status.Text = alias == null
+            ? "已发起 " + app.Name + " 桌面版启动  ·  " + address
+            : "已发起 ChatGPT 启动  ·  " + address + "（不含 Skydive）";
     }
 }

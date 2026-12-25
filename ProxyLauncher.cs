@@ -258,6 +258,18 @@ internal static class LaunchTarget
         throw new InvalidOperationException("软件包清单中未登记该桌面应用的启动入口。");
     }
 
+    // 执行别名可把代理环境传给支持继承的后台服务，Windows 单独启动的 Skydive 不在此保证范围内。
+    internal static string ChatGptAlias(string package)
+    {
+        if (package != "OpenAI.Codex_2p2nqsd0c76g0!App")
+            return null;
+        string alias = Path.Combine(ProfileLocal, "Microsoft", "WindowsApps",
+            package.Split('!')[0], "chatgpt-desktop.exe");
+        if (!IsExecutable(alias))
+            throw new InvalidOperationException("请先在 Windows 应用执行别名中启用 chatgpt-desktop.exe，再启动 ChatGPT。");
+        return alias;
+    }
+
     internal static void ActivatePackage(string appId, string arguments)
     {
         // 通过 Windows 保留软件包身份，激活失败时用 HRESULT 报告系统错误。
