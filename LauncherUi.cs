@@ -33,11 +33,11 @@ internal static class LauncherStyle
         };
     }
 
-    internal static Button Button(string title, bool primary = false, int width = 112)
+    internal static Button Button(string title, bool primary = false)
     {
         var button = new Button
         {
-            Text = title, Size = new Size(width, 40), FlatStyle = FlatStyle.Flat,
+            Text = title, Size = new Size(112, 40), FlatStyle = FlatStyle.Flat,
             Cursor = Cursors.Hand, Anchor = AnchorStyles.Right,
             Margin = new Padding(8, 0, 0, 0), UseVisualStyleBackColor = false
         };
@@ -94,11 +94,7 @@ internal sealed class LauncherForm : Form
     };
     private readonly Label proxyHint = LauncherStyle.Label("", 9);
     private readonly Button test = LauncherStyle.Button("测试连接");
-    private readonly Button installChinese = LauncherStyle.Button("一键汉化", width: 84);
-    private readonly Button restoreEnglish = LauncherStyle.Button("恢复英文", width: 84);
-    private readonly AntigravityLocalization localization = AntigravityLocalization.ForCurrentUser();
     private bool busy;
-    private bool changingLanguage;
     private bool exitRequested;
 
     internal LauncherForm()
@@ -185,24 +181,8 @@ internal sealed class LauncherForm : Form
             var start = LauncherStyle.Button("启动桌面版", true);
             start.AccessibleName = "启动 " + app.Name + " 桌面版";
             start.Click += async (sender, args) => await RunAsync(() => LaunchAsync(index));
-            Control actions = start;
-            if (app.Id == "antigravity")
-            {
-                // 汉化按钮只属于 Antigravity，其他应用沿用原来的桌面启动入口。
-                var group = new FlowLayoutPanel
-                {
-                    AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                    WrapContents = false, Anchor = AnchorStyles.Right, Margin = Padding.Empty
-                };
-                installChinese.Click += async (sender, args) => await RunAsync(() => ChangeLanguageAsync(true));
-                restoreEnglish.Click += async (sender, args) => await RunAsync(() => ChangeLanguageAsync(false));
-                group.Controls.Add(installChinese);
-                group.Controls.Add(restoreEnglish);
-                group.Controls.Add(start);
-                actions = group;
-            }
-            row.Controls.Add(actions, 1, 0);
-            row.SetRowSpan(actions, 2);
+            row.Controls.Add(start, 1, 0);
+            row.SetRowSpan(start, 2);
             nativeButtons[i] = start;
             page.Controls.Add(row, 0, i + 2);
         }
@@ -219,12 +199,6 @@ internal sealed class LauncherForm : Form
         trayMenu.Items.Add("打开", null, (sender, args) => RestoreFromTray());
         trayMenu.Items.Add("退出", null, (sender, args) =>
         {
-            // 等待汉化完成原子替换和校验，避免退出时提前释放操作锁。
-            if (changingLanguage)
-            {
-                MessageBox.Show("请等待 Antigravity 语言操作完成后再退出。", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
             exitRequested = true;
             Close();
         });
@@ -264,10 +238,9 @@ internal sealed class LauncherForm : Form
 
     private void Render()
     {
-        // 同一次测试、下载或启动期间固定输入地址，避免操作结果与显示地址不一致。
+        // 测试或启动期间固定输入地址，避免操作结果与显示地址不一致。
         proxyAddress.ReadOnly = busy;
         test.Enabled = !busy;
-        installChinese.Enabled = restoreEnglish.Enabled = !busy && programs[0] != null;
         for (int i = 0; i < nativeButtons.Length; i++)
         {
             bool found = programs[i] != null;
@@ -359,49 +332,6 @@ internal sealed class LauncherForm : Form
         Array.Copy(checks, results, checks.Length);
         int passed = checks.Count(result => result.Ok);
         status.Text = "连通性测试完成，" + passed + " / " + checks.Length + " 个探测地址可用。";
-    }
-
-    private async Task ChangeLanguageAsync(bool install)
-    {
-        Service app = Service.All[0];
-        string exe = LaunchTarget.FindDesktop(app);
-        if (exe == null)
-        {
-            status.Text = "没有找到 Antigravity 桌面版。";
-            RefreshTargets();
-            return;
-        }
-        if (LaunchTarget.DesktopIsRunning(app, exe))
-        {
-            status.Text = "请彻底退出 Antigravity，再点击「一键汉化」或「恢复英文」。";
-            return;
-        }
-        // 社区汉化可直接用原版备份离线恢复，旧版仅在对应工具包缺失时联网。
-        bool needsProxy = install || await Task.Run(() => localization.RestoreNeedsProxy(exe));
-        string address = needsProxy ? await ResolveProxyAsync(true) : Network.Parse(proxyAddress.Text);
-        if (needsProxy && address == null)
-            return;
-        status.Text = "正在准备 Antigravity 汉化组件…";
-        var progress = new Progress<string>(message => { if (!IsDisposed) status.Text = message; });
-        changingLanguage = true;
-        string version;
-        try
-        {
-            version = await Task.Run(() => localization.Apply(exe, address, install, progress));
-        }
-        finally
-        {
-            changingLanguage = false;
-        }
-        if (install)
-        {
-            // 汉化完成后仍由启动器按共享代理设置启动桌面版。
-            status.Text = "中文已安装，正在带代理启动 Antigravity…";
-            await LaunchAsync(0);
-            status.Text = "已应用汉化包 " + version + "。 " + status.Text;
-        }
-        else
-            status.Text = "已恢复 Antigravity 官方英文资源。";
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
